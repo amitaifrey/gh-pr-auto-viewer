@@ -535,6 +535,326 @@
     }
   }
 
+  // ---- adjusted line totals ----
+  // Next to the PR's "+X −Y" total, show the total without the files the
+  // user's patterns match. Per-file counts come from (a) each diff row's
+  // header (sr-only / aria "N additions & M deletions", or "+N" / "−M"
+  // spans) and (b) the page's embedded JSON payload, which also covers rows
+  // the virtualized list hasn't mounted.
+  const ADJUSTED_ID = 'greadext-adjusted-total';
+  let statsPr = null;
+  const fileStats = new Map(); // path -> { add, del }
+  let jsonStatsScannedFor = null;
+
+  function ensureStatsPr() {
+    const pr = getPrBase();
+    if (pr !== statsPr) {
+      statsPr = pr;
+      fileStats.clear();
+      jsonStatsScannedFor = null;
+    }
+  }
+
+  const toInt = (s) => parseInt(String(s).replace(/[^\d]/g, ''), 10) || 0;
+
+  function parseStatsText(text) {
+    const t = (text || '').replace(LRM_RE, '');
+    if (t.length > 300) return null;
+    const a = t.match(/([\d,]+)\s+(?:additions?|lines? added)/i);
+    const d = t.match(/([\d,]+)\s+(?:deletions?|lines? (?:deleted|removed))/i);
+    if (!a || !d) return null;
+    return { add: toInt(a[1]), del: toInt(d[1]) };
+  }
+
+  const PLUS_RE = /^\+\s?([\d,]+)$/;
+  const MINUS_RE = /^[−–-]\s?([\d,]+)$/;
+
+  function leafText(el) {
+    return el.children.length ? null : (el.textContent || '').replace(LRM_RE, '').trim();
+  }
+
+  // "+N" and "−M" leaf spans inside `root`, with the elements themselves so
+  // the adjusted total can copy their styling.
+  function parsePlusMinus(root) {
+    let add = null;
+    let del = null;
+    let addEl = null;
+    let delEl = null;
+    for (const el of root.querySelectorAll('span,div,a,strong')) {
+      const t = leafText(el);
+      if (!t) continue;
+      let m;
+      if (add === null && (m = t.match(PLUS_RE))) {
+        add = toInt(m[1]);
+        addEl = el;
+      } else if (del === null && (m = t.match(MINUS_RE))) {
+        del = toInt(m[1]);
+        delEl = el;
+      }
+      if (add !== null && del !== null) return { add, del, addEl, delEl };
+    }
+    return null;
+  }
+
+  function rowStats(fileEl) {
+    const header = fileEl.querySelector('[data-diff-header-wrapper], .file-header');
+    const scope = header || fileEl;
+    for (const el of scope.querySelectorAll('.sr-only, [aria-label], [title]')) {
+      const s =
+        parseStatsText(el.getAttribute('aria-label')) ||
+        parseStatsText(el.getAttribute('title')) ||
+        (el.classList.contains('sr-only') ? parseStatsText(el.textContent) : null);
+      if (s) return s;
+    }
+    // Only trust bare "+N"/"−M" spans inside a real header, never diff lines.
+    return header ? parsePlusMinus(header) : null;
+  }
+
+  async function recordRowStats(fileEl) {
+    const s = rowStats(fileEl);
+    if (!s) return;
+    const { path, verified } = await getFilePath(fileEl);
+    if (path && verified) fileStats.set(path, s);
+  }
+
+  const ADD_KEY_RE = /^(additions|linesAdded|addedLines|added)$/i;
+  const DEL_KEY_RE = /^(deletions|linesDeleted|linesRemoved|deletedLines|removed|deleted)$/i;
+  const PATH_KEYS = ['path', 'filePath', 'newPath', 'headPath', 'fileName', 'name'];
+
+  function scanEmbeddedStats() {
+    const scripts = document.querySelectorAll('script[type="application/json"]');
+    const sig = `${location.pathname}|${scripts.length}`;
+    if (jsonStatsScannedFor === sig) return;
+    jsonStatsScannedFor = sig;
+    const walk = (node, depth) => {
+      if (depth > 40 || node == null || typeof node !== 'object') return;
+      if (Array.isArray(node)) {
+        for (const v of node) walk(v, depth + 1);
+        return;
+      }
+      let add, del, path;
+      for (const k in node) {
+        const v = node[k];
+        if (typeof v === 'number') {
+          if (ADD_KEY_RE.test(k)) add = v;
+          else if (DEL_KEY_RE.test(k)) del = v;
+        }
+      }
+      if (add !== undefined && del !== undefined) {
+        for (const k of PATH_KEYS) {
+          if (typeof node[k] === 'string' && node[k] && !node[k].includes('\n')) {
+            path = node[k];
+            break;
+          }
+        }
+        if (path && !fileStats.has(path)) fileStats.set(path, { add, del });
+      }
+      for (const k in node) walk(node[k], depth + 1);
+    };
+    for (const s of scripts) {
+      try {
+        walk(JSON.parse(s.textContent || 'null'), 0);
+      } catch (_) {}
+    }
+  }
+
+  // Every file path in the PR that we can name.
+  async function knownPaths() {
+    const paths = new Set(fileStats.keys());
+    document
+      .querySelectorAll('[data-tagsearch-path]')
+      .forEach((el) => paths.add(el.getAttribute('data-tagsearch-path')));
+    for (const a of treeAnchors()) {
+      const d = treeAnchorDigest(a);
+      const p = d && (await resolveDigest(d));
+      if (p) paths.add(p);
+    }
+    return paths;
+  }
+
+  const outsideRows = (el) =>
+    !el.closest(`[data-path-digest], #pr-file-tree, .file, #${ADJUSTED_ID}`);
+
+  // The PR-wide "+X −Y" total. Legacy: #diffstat. New UI: an aria/sr-only
+  // "N additions & M deletions" label, or a "+N" leaf next to a "−M" leaf,
+  // outside any diff row or the file tree.
+  function findTotal() {
+    const legacy = document.getElementById('diffstat');
+    if (legacy) {
+      const s = parsePlusMinus(legacy);
+      if (s) return { el: legacy, ...s };
+    }
+    for (const el of document.querySelectorAll('[aria-label], .sr-only')) {
+      if (!outsideRows(el)) continue;
+      const s = parseStatsText(el.getAttribute('aria-label') || el.textContent);
+      if (s) {
+        // Prefer the visible "+N −M" next to the label, for styling.
+        const host = el.classList.contains('sr-only') ? el.parentElement : el;
+        const vis = host && parsePlusMinus(host);
+        return { el: host || el, ...s, addEl: vis?.addEl, delEl: vis?.delEl };
+      }
+    }
+    for (const el of document.querySelectorAll('span,div,a,strong')) {
+      const t = leafText(el);
+      if (!t || !PLUS_RE.test(t) || !outsideRows(el)) continue;
+      let anc = el.parentElement;
+      for (let i = 0; i < 3 && anc; i++, anc = anc.parentElement) {
+        const s = parsePlusMinus(anc);
+        if (s) return { el: anc, ...s };
+      }
+    }
+    return null;
+  }
+
+  const fmt = (n) => n.toLocaleString('en-US');
+
+  // Inline style mirroring GitHub's own "+N" / "−M" so the adjusted total
+  // reads as part of the same header (class names are minified hashes, so
+  // copying computed values is more reliable than copying classes).
+  function mirrorStyle(el, props) {
+    if (!el) return '';
+    const cs = getComputedStyle(el);
+    // Single quotes: these values go inside a style="..." attribute.
+    return props.map((p) => `${p}:${cs.getPropertyValue(p).replace(/"/g, "'")};`).join('');
+  }
+  const FONT_PROPS = ['font-family', 'font-size', 'font-weight', 'line-height', 'letter-spacing'];
+
+  // Skip past text-less siblings (the green/red diffstat squares) so the
+  // adjusted total follows the whole "+X −Y ■■■■■" group.
+  function insertionPoint(anchor) {
+    let after = anchor;
+    let next = after.nextElementSibling;
+    while (next && next.id !== ADJUSTED_ID && !(next.textContent || '').trim()) {
+      after = next;
+      next = after.nextElementSibling;
+    }
+    return after;
+  }
+
+  function renderAdjusted({ anchor, addEl, delEl, add, del, matched, missing, approx }) {
+    let badge = document.getElementById(ADJUSTED_ID);
+    if (!badge) {
+      badge = document.createElement('span');
+      badge.id = ADJUSTED_ID;
+    }
+    const font = mirrorStyle(addEl, FONT_PROPS);
+    const addStyle = mirrorStyle(addEl, ['color']);
+    const delStyle = mirrorStyle(delEl, ['color']);
+    const mutedStyle = 'color:var(--fgColor-muted, var(--color-fg-muted, #9198a1));';
+    if (anchor) {
+      const after = insertionPoint(anchor);
+      if (badge.previousElementSibling !== after) after.after(badge);
+      badge.style.cssText = `margin-left:8px;white-space:nowrap;${font}`;
+    } else {
+      // No total on the page to sit next to: float it.
+      if (!badge.isConnected) document.body.appendChild(badge);
+      badge.style.cssText =
+        'position:fixed;right:16px;bottom:16px;z-index:100;padding:6px 10px;' +
+        'border-radius:6px;font-size:12px;white-space:nowrap;' +
+        'background:var(--bgColor-default,#fff);border:1px solid var(--borderColor-default,#d0d7de);' +
+        'box-shadow:0 1px 3px rgba(0,0,0,.12);';
+    }
+    const html =
+      `<span style="${mutedStyle}">· ${approx ? '≈' : ''}</span>` +
+      `<span class="color-fg-success" style="${addStyle}">+${fmt(add)}</span> ` +
+      `<span class="color-fg-danger" style="${delStyle}">−${fmt(del)}</span> ` +
+      `<span style="${mutedStyle}font-weight:normal;">without ${matched} matched file${matched === 1 ? '' : 's'}` +
+      `${missing ? ` (${missing} without line counts)` : ''}</span>`;
+    // Only touch the DOM when the content changes: our own mutations would
+    // otherwise retrigger the observer -> scan -> render loop.
+    // (Compare against what we last wrote: the browser re-serializes style
+    // attributes, so innerHTML would never compare equal.)
+    if (badge.__greadextHtml !== html) {
+      badge.innerHTML = html;
+      badge.__greadextHtml = html;
+    }
+    const title = 'Line totals excluding files matched by your Auto-Viewer patterns';
+    if (badge.title !== title) badge.title = title;
+  }
+
+  function removeAdjusted() {
+    document.getElementById(ADJUSTED_ID)?.remove();
+  }
+
+  let lastTotalsLog = null;
+  let adjustedRunning = false;
+  let adjustedAgain = false;
+  async function updateAdjustedTotal() {
+    if (adjustedRunning) {
+      adjustedAgain = true;
+      return;
+    }
+    adjustedRunning = true;
+    try {
+      do {
+        adjustedAgain = false;
+        if (!isPullFilesPage() || !settings.enabled) {
+          removeAdjusted();
+          return;
+        }
+        ensureStatsPr();
+        scanEmbeddedStats();
+        const paths = await knownPaths();
+        let mAdd = 0;
+        let mDel = 0;
+        let matched = 0;
+        let missing = 0;
+        let sumAdd = 0;
+        let sumDel = 0;
+        for (const p of paths) {
+          const s = fileStats.get(p);
+          if (s) {
+            sumAdd += s.add;
+            sumDel += s.del;
+          }
+          if (!window.GReadGlob.matchAny(p, settings.patterns)) continue;
+          matched++;
+          if (s) {
+            mAdd += s.add;
+            mDel += s.del;
+          } else {
+            missing++;
+          }
+        }
+        if (matched === 0) {
+          removeAdjusted();
+          continue;
+        }
+        const total = findTotal();
+        // Without an on-page total, our own sum is only right if every
+        // file has counts.
+        const allCounted = [...paths].every((p) => fileStats.has(p));
+        const logSig = `${paths.size}|${fileStats.size}|${matched}|${missing}|${!!total}`;
+        if (logSig !== lastTotalsLog) {
+          lastTotalsLog = logSig;
+          console.log(
+            `[GReadExt] line totals: ${paths.size} files known, ${fileStats.size} with counts, ` +
+              `${matched} matched (${missing} without counts), page total ` +
+              (total ? `+${total.add} −${total.del}` : 'not found')
+          );
+        }
+        if (!total && !allCounted) {
+          removeAdjusted();
+          continue;
+        }
+        const add = (total ? total.add : sumAdd) - mAdd;
+        const del = (total ? total.del : sumDel) - mDel;
+        renderAdjusted({
+          anchor: total?.el || null,
+          addEl: total?.addEl || null,
+          delEl: total?.delEl || null,
+          add: Math.max(0, add),
+          del: Math.max(0, del),
+          matched,
+          missing,
+          approx: missing > 0,
+        });
+      } while (adjustedAgain);
+    } finally {
+      adjustedRunning = false;
+    }
+  }
+
   let lastReportedCount = -1;
   function scan({ force = false } = {}) {
     if (!isPullFilesPage()) return;
@@ -560,6 +880,10 @@
     }
     files.forEach((el) => processFile(el, { force }));
     scanOffscreen();
+    ensureStatsPr();
+    Promise.all(files.map((el) => recordRowStats(el).catch(() => {}))).then(() =>
+      updateAdjustedTotal()
+    );
   }
 
   // ---- off-screen files (virtualized /changes list) ----
@@ -727,6 +1051,7 @@
   window.GReadStorage.onChanged((changes) => {
     if (changes.patterns) settings.patterns = changes.patterns.newValue || [];
     if (changes.enabled) settings.enabled = changes.enabled.newValue;
+    updateAdjustedTotal();
   });
 
   // Manual trigger from popup

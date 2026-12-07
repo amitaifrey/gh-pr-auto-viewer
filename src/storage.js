@@ -8,11 +8,14 @@
     '**/*_pb.js',
     '**/*_pb.ts',
     '**/*_pb2.py',
+    '**/*_pb2.pyi',
     '**/*_pb2_grpc.py',
     '**/*.generated.*',
     '**/generated/**',
     '**/__generated__/**',
     '**/*.gen.go',
+    '**/gen.go',
+    'api/proto/gen/**',
     '',
     'package-lock.json',
     'yarn.lock',
@@ -29,6 +32,8 @@
     '**/dist/**',
     '**/build/**',
     '**/.next/**',
+    '',
+    '.trail/learnings/*.md',
   ];
 
   const DEFAULTS = {
